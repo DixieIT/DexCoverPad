@@ -73,7 +73,7 @@ class MainActivity : AppCompatActivity() {
                             @Suppress("DEPRECATION")
                             intent.getParcelableExtra("binder")
                         }
-                        container?.getBinder()
+                        container?.binder
                     }.getOrNull() ?: intent.extras?.getBinder("binder")
 
                     if (rawBinder != null) {
