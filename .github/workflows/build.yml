@@ -60,6 +60,15 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace --no-daemon
 
+      # Upload Debug APK right away so it is available even if the release build fails
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DexTouchpad-Shizuku-Debug
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 30
+          if-no-files-found: warn
+
       # Decode signing key for release build
       - name: Decode Keystore
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
@@ -87,15 +96,6 @@ jobs:
           echo ""
           echo "=== Release APK ==="
           find app/build/outputs/apk/release -name "*.apk" -exec ls -lh {} \; || echo "No release APK built"
-
-      # Upload Debug APK as artifact
-      - name: Upload Debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: DexTouchpad-Shizuku-Debug
-          path: app/build/outputs/apk/debug/*.apk
-          retention-days: 30
-          if-no-files-found: warn
 
       # Upload Release APK as artifact
       - name: Upload Release APK
