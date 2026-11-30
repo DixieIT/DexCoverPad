@@ -29,34 +29,50 @@ class ShizukuUserService() : IMouseControl.Stub() {
     private var restX = 0f
     private var restY = 0f
     private var restScroll = 0f
+    private var libLoaded = false
+    private var nativeLibDir: String? = null
+    private var lastError: String? = null
 
     // Shizuku (API 13+) prefers this constructor and passes a Context for our package.
+    // Must never throw: a crash here means Shizuku never calls onServiceConnected.
     constructor(context: Context) : this() {
-        loadLibrary(context.applicationInfo.nativeLibraryDir)
-        createDevice()
+        try {
+            nativeLibDir = context.applicationInfo.nativeLibraryDir
+            loadLibrary()
+            createDevice()
+        } catch (t: Throwable) {
+            fail("init failed", t)
+        }
     }
 
-    private var libLoaded = false
+    private fun fail(msg: String, t: Throwable? = null) {
+        lastError = if (t != null) "$msg: ${t.javaClass.simpleName}: ${t.message}" else msg
+        Log.e(TAG, msg, t)
+    }
 
     init {
         Log.i(TAG, "created, uid=${Process.myUid()}")
     }
 
-    private fun loadLibrary(nativeLibDir: String?) {
+    private fun loadLibrary() {
         if (libLoaded) return
         try {
             System.loadLibrary(LIB_NAME)
             libLoaded = true
             return
-        } catch (e: UnsatisfiedLinkError) {
-            Log.w(TAG, "System.loadLibrary failed, trying explicit path", e)
+        } catch (t: Throwable) {
+            Log.w(TAG, "System.loadLibrary failed, trying explicit path", t)
         }
         val f = nativeLibDir?.let { File(it, "lib$LIB_NAME.so") }
-        if (f != null && f.exists()) {
+        if (f == null || !f.exists()) {
+            fail("lib$LIB_NAME.so not found (dir=$nativeLibDir)")
+            return
+        }
+        try {
             System.load(f.absolutePath)
             libLoaded = true
-        } else {
-            Log.e(TAG, "lib$LIB_NAME.so not found (dir=$nativeLibDir)")
+        } catch (t: Throwable) {
+            fail("System.load(${f.absolutePath}) failed", t)
         }
     }
 
@@ -65,16 +81,24 @@ class ShizukuUserService() : IMouseControl.Stub() {
         ready = try {
             MouseNative.nativeCreateUHid()
         } catch (t: Throwable) {
-            Log.e(TAG, "nativeCreateUHid failed", t)
+            fail("nativeCreateUHid failed", t)
             false
         }
+        if (!ready && lastError == null) {
+            lastError = "could not open /dev/uhid (uid=${Process.myUid()})"
+        }
+        if (ready) lastError = null
         Log.i(TAG, "UHid device created: $ready")
     }
 
     override fun isReady(): Boolean = synchronized(lock) {
-        if (!libLoaded) loadLibrary(null)
+        if (!libLoaded) loadLibrary()
         if (!ready) createDevice()
         ready
+    }
+
+    override fun getStatus(): String = synchronized(lock) {
+        "uid=${Process.myUid()} lib=$libLoaded uhid=$ready" + (lastError?.let { " — $it" } ?: "")
     }
 
     override fun moveCursor(deltaX: Float, deltaY: Float) = synchronized(lock) {

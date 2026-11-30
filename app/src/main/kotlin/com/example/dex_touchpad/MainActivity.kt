@@ -3,12 +3,20 @@ package com.example.dex_touchpad
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ServiceConnection
 import android.content.SharedPreferences
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.IBinder
 import android.util.Log
+import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.example.dex_touchpad.BuildConfig
 import com.example.dex_touchpad.IMouseControl
@@ -23,6 +31,7 @@ private const val SHIZUKU_REQUEST_CODE = 100
 private const val PREFS_NAME = "dex_touchpad_prefs"
 private const val PREF_SENSITIVITY = "sensitivity"
 private const val DEFAULT_SENSITIVITY = 1.5f
+private const val CONNECT_TIMEOUT_MS = 10_000L
 
 class MainActivity : AppCompatActivity() {
 
@@ -32,29 +41,37 @@ class MainActivity : AppCompatActivity() {
     private var touchpadService: TouchpadService? = null
     private var mouseControl: IMouseControl? = null
     private var isUserServiceBound = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val connectTimeout = Runnable {
+        if (mouseControl == null && isUserServiceBound) {
+            updateStatus("Shizuku user service did not start within 10 s — tap Show logs")
+        }
+    }
 
     // Shizuku UserService — runs as shell/root UID and owns the virtual UHid mouse
     private val userServiceArgs = UserServiceArgs(
         ComponentName(BuildConfig.APPLICATION_ID, ShizukuUserService::class.java.name)
     ).daemon(false)
         .processNameSuffix("user_service")
-        .debuggable(BuildConfig.DEBUG)
+        .debuggable(false)
         .version(BuildConfig.VERSION_CODE)
 
     // The Shizuku user service binder *is* the IMouseControl implementation
     private val userServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             Log.d(TAG, "Shizuku UserService connected")
+            mainHandler.removeCallbacks(connectTimeout)
             if (service == null || !service.pingBinder()) {
                 updateStatus("Error: invalid binder from Shizuku")
                 return
             }
             val control = IMouseControl.Stub.asInterface(service)
             val ready = runCatching { control.isReady() }.getOrDefault(false)
+            val detail = runCatching { control.status }.getOrElse { "status unavailable: ${it.message}" }
             setMouseControl(control)
             updateStatus(
                 if (ready) "Connected — touchpad active"
-                else "Connected, but /dev/uhid could not be opened (see logcat: ShizukuUserService)"
+                else "Connected, but the virtual mouse failed:\n$detail"
             )
         }
 
@@ -135,6 +152,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(connectTimeout)
         unregisterShizukuListeners()
         if (isUserServiceBound) {
             try {
@@ -191,6 +209,8 @@ class MainActivity : AppCompatActivity() {
             updateStatus("Connecting via Shizuku...")
             Shizuku.bindUserService(userServiceArgs, userServiceConnection)
             isUserServiceBound = true
+            mainHandler.removeCallbacks(connectTimeout)
+            mainHandler.postDelayed(connectTimeout, CONNECT_TIMEOUT_MS)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to bind user service", e)
             updateStatus("Failed to connect: ${e.message}")
@@ -231,6 +251,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnReconnect.setOnClickListener {
             reconnect()
         }
+        binding.btnLogs.setOnClickListener {
+            showLogs()
+        }
     }
 
     private fun reconnect() {
@@ -245,6 +268,52 @@ class MainActivity : AppCompatActivity() {
         }
         updateStatus("Reconnecting...")
         checkShizukuAndConnect()
+    }
+
+    /**
+     * Reads recent logcat lines through Shizuku (shell UID can read all logs) and shows the
+     * ones relevant to this app, so failures can be diagnosed without a computer.
+     */
+    private fun showLogs() {
+        if (!Shizuku.pingBinder()) {
+            Toast.makeText(this, "Shizuku is not running", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Thread {
+            val text = try {
+                val m = Shizuku::class.java.getDeclaredMethod(
+                    "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
+                )
+                m.isAccessible = true
+                val proc = m.invoke(null, arrayOf("logcat", "-d", "-t", "3000", "-v", "time"), null, null) as java.lang.Process
+                val filter = Regex("shizuku|uhid|dextouchpad|dex_touchpad|MainActivity|AndroidRuntime|FATAL|linker", RegexOption.IGNORE_CASE)
+                val lines = proc.inputStream.bufferedReader().readLines().filter { filter.containsMatchIn(it) }
+                proc.waitFor()
+                if (lines.isEmpty()) "No matching log lines." else lines.takeLast(150).joinToString("\n")
+            } catch (t: Throwable) {
+                "Could not read logs: ${t.javaClass.simpleName}: ${t.message}"
+            }
+            runOnUiThread { showLogDialog(text) }
+        }.start()
+    }
+
+    private fun showLogDialog(text: String) {
+        val tv = TextView(this).apply {
+            this.text = text
+            setTextIsSelectable(true)
+            textSize = 11f
+            setPadding(32, 24, 32, 24)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Logs")
+            .setView(ScrollView(this).apply { addView(tv) })
+            .setPositiveButton("Copy") { _, _ ->
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("dex touchpad logs", text))
+                Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun updateStatus(status: String) {
