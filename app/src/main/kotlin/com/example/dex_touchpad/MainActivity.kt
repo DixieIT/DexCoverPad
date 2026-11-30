@@ -187,7 +187,8 @@ class MainActivity : AppCompatActivity() {
             addAction(ACTION_SERVICE_EXIT)
         }
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(binderReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            // Must be EXPORTED: the binder is broadcast by the native process running as shell UID
+            registerReceiver(binderReceiver, filter, Context.RECEIVER_EXPORTED)
         } else {
             registerReceiver(binderReceiver, filter)
         }
