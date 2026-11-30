@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.dex_touchpad"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "2.1"
     }
 
     buildTypes {
@@ -30,6 +30,14 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    packaging {
+        // Keep libdextouchpad.so extracted on disk so the Shizuku user service
+        // process can load it from applicationInfo.nativeLibraryDir.
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 
     buildFeatures {

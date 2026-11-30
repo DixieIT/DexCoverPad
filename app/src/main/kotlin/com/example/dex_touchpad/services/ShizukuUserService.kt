@@ -1,106 +1,133 @@
 package com.example.dex_touchpad.services
 
+import android.content.Context
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import com.example.dex_touchpad.IMouseControl
 import java.io.File
+import kotlin.math.abs
+import kotlin.system.exitProcess
 
 private const val TAG = "ShizukuUserService"
+private const val LIB_NAME = "dextouchpad"
+private const val BTN_LEFT = 272
+private const val BTN_RIGHT = 273
+private const val BTN_MIDDLE = 274
+private const val SCROLL_UNITS_PER_TICK = 12f
 
 /**
- * Shizuku UserService — this class is instantiated by Shizuku in a
- * separate process running as shell UID (2000).
- *
- * Its job is to:
- *   1. Grant WRITE_SECURE_SETTINGS to the main app
- *   2. Find and copy libdextouchpad.so to /data/local/tmp
- *   3. Execute libdextouchpad.so as a native process
- *
- * The native process (libdextouchpad.so) then sends its IMouseControl
- * binder back to the main app via a system broadcast.
- *
- * This class must NOT extend android.app.Service because Shizuku
- * manages its lifecycle via IPC — it just needs to implement IMouseControl.Stub.
+ * Runs inside a process started by Shizuku with shell (or root) UID, which can
+ * open /dev/uhid. It loads libdextouchpad.so via JNI, creates a virtual mouse,
+ * and is handed back to the app as an IMouseControl binder through
+ * ServiceConnection.onServiceConnected.
  */
-class ShizukuUserService : IMouseControl.Stub() {
+class ShizukuUserService() : IMouseControl.Stub() {
+
+    private val lock = Any()
+    private var ready = false
+    private var restX = 0f
+    private var restY = 0f
+    private var restScroll = 0f
+
+    // Shizuku (API 13+) prefers this constructor and passes a Context for our package.
+    constructor(context: Context) : this() {
+        loadLibrary(context.applicationInfo.nativeLibraryDir)
+        createDevice()
+    }
+
+    private var libLoaded = false
 
     init {
-        Log.d(TAG, "ShizukuUserService created, UID=${Process.myUid()}")
-        startNativeService()
+        Log.i(TAG, "created, uid=${Process.myUid()}")
     }
 
-    override fun moveCursor(deltaX: Float, deltaY: Float) {}
-    override fun sendClick(buttonCode: Int) {}
-    override fun sendScroll(verticalDelta: Float, horizontalDelta: Float) {}
+    private fun loadLibrary(nativeLibDir: String?) {
+        if (libLoaded) return
+        try {
+            System.loadLibrary(LIB_NAME)
+            libLoaded = true
+            return
+        } catch (e: UnsatisfiedLinkError) {
+            Log.w(TAG, "System.loadLibrary failed, trying explicit path", e)
+        }
+        val f = nativeLibDir?.let { File(it, "lib$LIB_NAME.so") }
+        if (f != null && f.exists()) {
+            System.load(f.absolutePath)
+            libLoaded = true
+        } else {
+            Log.e(TAG, "lib$LIB_NAME.so not found (dir=$nativeLibDir)")
+        }
+    }
+
+    private fun createDevice() {
+        if (!libLoaded) return
+        ready = try {
+            MouseNative.nativeCreateUHid()
+        } catch (t: Throwable) {
+            Log.e(TAG, "nativeCreateUHid failed", t)
+            false
+        }
+        Log.i(TAG, "UHid device created: $ready")
+    }
+
+    override fun isReady(): Boolean = synchronized(lock) {
+        if (!libLoaded) loadLibrary(null)
+        if (!ready) createDevice()
+        ready
+    }
+
+    override fun moveCursor(deltaX: Float, deltaY: Float) = synchronized(lock) {
+        if (!ready) return@synchronized
+        restX += deltaX
+        restY += deltaY
+        var dx = restX.toInt()
+        var dy = restY.toInt()
+        restX -= dx
+        restY -= dy
+        while (dx != 0 || dy != 0) {
+            val sx = dx.coerceIn(-127, 127)
+            val sy = dy.coerceIn(-127, 127)
+            MouseNative.nativeUHidEvent(sx, sy)
+            dx -= sx
+            dy -= sy
+        }
+    }
+
+    override fun sendClick(buttonCode: Int) = synchronized(lock) {
+        if (!ready) return@synchronized
+        val press: (Boolean) -> Unit = when (buttonCode) {
+            BTN_RIGHT -> { p -> MouseNative.nativeUHidPressR(p) }
+            BTN_MIDDLE -> { p -> MouseNative.nativeUHidPressM(p) }
+            else -> { p -> MouseNative.nativeUHidPressL(p) }
+        }
+        press(true)
+        SystemClock.sleep(15)
+        press(false)
+    }
+
+    override fun sendScroll(verticalDelta: Float, horizontalDelta: Float) = synchronized(lock) {
+        if (!ready) return@synchronized
+        restScroll += verticalDelta
+        val ticks = (restScroll / SCROLL_UNITS_PER_TICK).toInt()
+        if (ticks != 0) {
+            restScroll -= ticks * SCROLL_UNITS_PER_TICK
+            var left = ticks
+            while (left != 0) {
+                val step = left.coerceIn(-127, 127)
+                MouseNative.nativeUHidScroll(step)
+                left -= step
+            }
+        }
+        if (abs(restScroll) > SCROLL_UNITS_PER_TICK * 10) restScroll = 0f
+    }
+
     override fun destroy() {
-        Log.d(TAG, "destroy() called")
-        stopNativeService()
-    }
-
-    private fun startNativeService() {
-        try {
-            Log.d(TAG, "UID=${Process.myUid()} — granting permissions and starting native service")
-
-            exec("pm grant com.example.dex_touchpad android.permission.WRITE_SECURE_SETTINGS")
-
-            val libPath = findNativeLib()
-            if (libPath == null) {
-                Log.e(TAG, "libdextouchpad.so not found")
-                return
-            }
-
-            exec("pkill -f libdextouchpad 2>/dev/null; true")
-            Thread.sleep(300)
-
-            val targetPath = "/data/local/tmp/libdextouchpad.so"
-            exec("cp -f '$libPath' '$targetPath' && chmod +x '$targetPath'")
-
-            val pb = ProcessBuilder("sh", "-c", "nohup '$targetPath' >/dev/null 2>&1 &")
-            pb.redirectErrorStream(true)
-            val proc = pb.start()
-            proc.inputStream.close()
-            Log.d(TAG, "Native UHid service started from $libPath")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to start native service", e)
+        Log.i(TAG, "destroy()")
+        synchronized(lock) {
+            if (ready) runCatching { MouseNative.nativeCloseUHid() }
+            ready = false
         }
-    }
-
-    private fun stopNativeService() {
-        try {
-            exec("pkill -f libdextouchpad 2>/dev/null; true")
-        } catch (e: Exception) {
-            Log.w(TAG, "Error stopping native service", e)
-        }
-    }
-
-    private fun exec(command: String) {
-        try {
-            val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", command))
-            process.inputStream.bufferedReader().readText()
-            process.errorStream.bufferedReader().readText()
-            process.waitFor()
-        } catch (e: Exception) {
-            Log.w(TAG, "exec failed: $command", e)
-        }
-    }
-
-    private fun findNativeLib(): String? {
-        try {
-            val process = Runtime.getRuntime().exec(arrayOf(
-                "sh", "-c",
-                "find /data/app -name 'libdextouchpad.so' 2>/dev/null | head -1"
-            ))
-            val result = process.inputStream.bufferedReader().readLine()?.trim()
-            process.waitFor()
-            if (!result.isNullOrEmpty() && File(result).exists()) {
-                Log.d(TAG, "Found native lib at: $result")
-                return result
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "find command failed", e)
-        }
-        val tmpPath = "/data/local/tmp/libdextouchpad.so"
-        if (File(tmpPath).exists()) return tmpPath
-        return null
+        exitProcess(0)
     }
 }

@@ -1,13 +1,10 @@
 package com.example.dex_touchpad
 
-import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.SharedPreferences
-import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.util.Log
@@ -16,7 +13,6 @@ import androidx.appcompat.app.AppCompatActivity
 import com.example.dex_touchpad.BuildConfig
 import com.example.dex_touchpad.IMouseControl
 import com.example.dex_touchpad.databinding.ActivityMainBinding
-import com.example.dex_touchpad.services.BinderContainer
 import com.example.dex_touchpad.services.ShizukuUserService
 import com.example.dex_touchpad.services.TouchpadService
 import rikka.shizuku.Shizuku
@@ -27,8 +23,6 @@ private const val SHIZUKU_REQUEST_CODE = 100
 private const val PREFS_NAME = "dex_touchpad_prefs"
 private const val PREF_SENSITIVITY = "sensitivity"
 private const val DEFAULT_SENSITIVITY = 1.5f
-private const val ACTION_SEND_BINDER = "intent.dextouchpad.sendBinder"
-private const val ACTION_SERVICE_EXIT = "intent.dextouchpad.exit"
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,63 +32,44 @@ class MainActivity : AppCompatActivity() {
     private var touchpadService: TouchpadService? = null
     private var mouseControl: IMouseControl? = null
     private var isUserServiceBound = false
-    private var isBroadcastRegistered = false
 
-    // Shizuku UserService — runs as shell UID, starts the native process
+    // Shizuku UserService — runs as shell/root UID and owns the virtual UHid mouse
     private val userServiceArgs = UserServiceArgs(
         ComponentName(BuildConfig.APPLICATION_ID, ShizukuUserService::class.java.name)
-    ).daemon(false).processNameSuffix("user_service").debuggable(false).version(1)
+    ).daemon(false)
+        .processNameSuffix("user_service")
+        .debuggable(BuildConfig.DEBUG)
+        .version(BuildConfig.VERSION_CODE)
 
-    // Connection for the Shizuku user service (just used to start the native process)
+    // The Shizuku user service binder *is* the IMouseControl implementation
     private val userServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            Log.d(TAG, "Shizuku UserService connected — native process should be starting")
-            updateStatus("Starting native service...")
-            // The native process will send us a binder via broadcast once ready
+            Log.d(TAG, "Shizuku UserService connected")
+            if (service == null || !service.pingBinder()) {
+                updateStatus("Error: invalid binder from Shizuku")
+                return
+            }
+            val control = IMouseControl.Stub.asInterface(service)
+            val ready = runCatching { control.isReady() }.getOrDefault(false)
+            setMouseControl(control)
+            updateStatus(
+                if (ready) "Connected — touchpad active"
+                else "Connected, but /dev/uhid could not be opened (see logcat: ShizukuUserService)"
+            )
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             Log.d(TAG, "Shizuku UserService disconnected")
             isUserServiceBound = false
+            setMouseControl(null)
+            updateStatus("Service stopped — tap Reconnect")
         }
     }
 
-    // Receives the IMouseControl binder from the native privileged process
-    private val binderReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            when (intent?.action) {
-                ACTION_SEND_BINDER -> {
-                    Log.d(TAG, "Received binder from native service")
-                    // Try BinderContainer wrapper first, then fall back to raw IBinder extra
-                    val rawBinder: IBinder? = runCatching {
-                        val container: BinderContainer? = if (Build.VERSION.SDK_INT >= 33) {
-                            intent.getParcelableExtra("binder", BinderContainer::class.java)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            intent.getParcelableExtra("binder")
-                        }
-                        container?.binder
-                    }.getOrNull() ?: intent.extras?.getBinder("binder")
-
-                    if (rawBinder != null) {
-                        mouseControl = IMouseControl.Stub.asInterface(rawBinder)
-                        touchpadService?.setMouseControl(mouseControl)
-                        binding.touchpadView.mouseControlService = mouseControl
-                        updateStatus("Connected — touchpad active")
-                    } else {
-                        Log.e(TAG, "Received null binder")
-                        updateStatus("Error: received null binder")
-                    }
-                }
-                ACTION_SERVICE_EXIT -> {
-                    Log.d(TAG, "Native service exited")
-                    mouseControl = null
-                    touchpadService?.setMouseControl(null)
-                    binding.touchpadView.mouseControlService = null
-                    updateStatus("Service stopped")
-                }
-            }
-        }
+    private fun setMouseControl(control: IMouseControl?) {
+        mouseControl = control
+        touchpadService?.setMouseControl(control)
+        binding.touchpadView.mouseControlService = control
     }
 
     private val touchpadServiceConnection = object : ServiceConnection {
@@ -139,7 +114,6 @@ class MainActivity : AppCompatActivity() {
 
         setupSensitivityControl()
         setupButtons()
-        registerBroadcastReceiver()
         registerShizukuListeners()
 
         startForegroundService(Intent(this, TouchpadService::class.java))
@@ -162,10 +136,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         unregisterShizukuListeners()
-        if (isBroadcastRegistered) {
-            unregisterReceiver(binderReceiver)
-            isBroadcastRegistered = false
-        }
         if (isUserServiceBound) {
             try {
                 Shizuku.unbindUserService(userServiceArgs, userServiceConnection, true)
@@ -179,20 +149,6 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Log.w(TAG, "Error unbinding touchpad service", e)
         }
-    }
-
-    private fun registerBroadcastReceiver() {
-        val filter = IntentFilter().apply {
-            addAction(ACTION_SEND_BINDER)
-            addAction(ACTION_SERVICE_EXIT)
-        }
-        if (Build.VERSION.SDK_INT >= 33) {
-            // Must be EXPORTED: the binder is broadcast by the native process running as shell UID
-            registerReceiver(binderReceiver, filter, Context.RECEIVER_EXPORTED)
-        } else {
-            registerReceiver(binderReceiver, filter)
-        }
-        isBroadcastRegistered = true
     }
 
     private fun registerShizukuListeners() {
@@ -278,8 +234,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun reconnect() {
-        mouseControl = null
-        binding.touchpadView.mouseControlService = null
+        setMouseControl(null)
         if (isUserServiceBound) {
             try {
                 Shizuku.unbindUserService(userServiceArgs, userServiceConnection, true)
